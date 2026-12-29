@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.3.2] - 2026-12-29
+
+- Fixed SQLite database creation and singleton locking when running directly from Linux Samba/CIFS, NFS, or GVFS network shares.
+- Added `Remove Group...` (reassigning tasks to `default`), right-click `Change Group...` on tasks, and session memory for the last used group when adding tasks.
+
 ## [1.3.1] - 2026-12-29
 
 - Switched to high-readability UI and monospace fonts (`Verdana` / `DejaVu Sans`, `Consolas` / `DejaVu Sans Mono`) with improved contrast and Windows GDI bold face matching.

@@ -72,6 +72,7 @@ fn clamp_to_visible_screens(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
 struct UiState {
     store: Rc<RefCell<TaskStore>>,
     active_filter: FilterMode,
+    last_used_group: Option<String>,
     visible_tasks: Vec<String>,
     selected_task: Option<String>,
     hovered_cell: Option<usize>,
@@ -732,11 +733,20 @@ fn open_add_task_dialog(state: &Rc<RefCell<UiState>>) {
         if let Some(mut old) = s.dialog_window.take() {
             old.hide();
         }
-        let pref = match &s.active_filter {
-            FilterMode::Group(g) => g.clone(),
-            _ => DEFAULT_GROUP.to_string(),
+        let store_ref = s.store.borrow();
+        let grps = store_ref.group_names();
+        let pref = if let Some(last) = &s.last_used_group
+            && store_ref.groups.contains(last)
+        {
+            last.clone()
+        } else if let FilterMode::Group(g) = &s.active_filter
+            && store_ref.groups.contains(g)
+        {
+            g.clone()
+        } else {
+            DEFAULT_GROUP.to_string()
         };
-        (s.store.borrow().group_names(), pref)
+        (grps, pref)
     };
 
     let fs = ui_font_size();
@@ -845,6 +855,7 @@ fn open_add_task_dialog(state: &Rc<RefCell<UiState>>) {
             match result {
                 Ok(added_name) => {
                     let mut s = st.borrow_mut();
+                    s.last_used_group = Some(grp.clone());
                     if matches!(s.active_filter, FilterMode::Hidden)
                         || matches!(&s.active_filter, FilterMode::Group(g) if *g != grp)
                     {
@@ -854,6 +865,9 @@ fn open_add_task_dialog(state: &Rc<RefCell<UiState>>) {
                     s.sync_group_pill();
                     s.refresh_visible_tasks();
                     s.refresh_labels();
+                    if let Some(vh) = s.views_window.as_mut() {
+                        vh.refresh();
+                    }
                     if let Some(mut w) = s.dialog_window.take() {
                         w.hide();
                     }
@@ -960,8 +974,9 @@ fn open_add_group_dialog(state: &Rc<RefCell<UiState>>) {
             let raw_group = grp_in.value();
             let result = st.borrow().store.borrow_mut().add_group(&raw_group);
             match result {
-                Ok(_) => {
+                Ok(added_grp) => {
                     let mut s = st.borrow_mut();
+                    s.last_used_group = Some(added_grp);
                     s.sync_group_pill();
                     if let Some(mut w) = s.dialog_window.take() {
                         w.hide();
@@ -1003,6 +1018,172 @@ fn open_add_group_dialog(state: &Rc<RefCell<UiState>>) {
 
     win.show();
     let _ = group_input.take_focus();
+    state.borrow_mut().dialog_window = Some(win);
+}
+
+fn open_remove_group_dialog(state: &Rc<RefCell<UiState>>) {
+    let (removable, initial_grp) = {
+        let mut s = state.borrow_mut();
+        if let Some(mut old) = s.dialog_window.take() {
+            old.hide();
+        }
+        let rem: Vec<String> = s
+            .store
+            .borrow()
+            .group_names()
+            .into_iter()
+            .filter(|g| !g.eq_ignore_ascii_case(DEFAULT_GROUP))
+            .collect();
+        let pref = match &s.active_filter {
+            FilterMode::Group(g) if rem.contains(g) => g.clone(),
+            _ => rem.first().cloned().unwrap_or_default(),
+        };
+        (rem, pref)
+    };
+
+    if removable.is_empty() {
+        show_error("No custom groups to remove ('default' cannot be removed).");
+        return;
+    }
+
+    let fs = ui_font_size();
+    let dlg_w = (fs * 24 + 104).max(380);
+    let dlg_h = (fs * 12 + 96).max(226);
+    let ctrl_h = (fs + 18).max(28);
+    let lbl_w = (fs * 4 + 16).max(60);
+
+    let mut win = Window::default()
+        .with_size(dlg_w, dlg_h)
+        .with_label("Remove Group");
+    win.set_color(WIN_BG);
+    win.make_resizable(true);
+    win.size_range(340, 196, 0, 0);
+    win.make_modal(true);
+
+    let mut col = Flex::new(0, 0, dlg_w, dlg_h, None).column();
+    col.set_margin(12);
+    col.set_pad(8);
+
+    let chosen_group = Rc::new(RefCell::new(initial_grp.clone()));
+
+    let mut grp_row = Flex::default().row();
+    grp_row.set_pad(6);
+    let mut grp_lbl = Frame::default()
+        .with_label("Group")
+        .with_align(Align::Left | Align::Inside);
+    style_label(&mut grp_lbl, Font::Helvetica, fs);
+    let mut grp_pill = DropdownPill::new(&initial_grp);
+    grp_row.fixed(&grp_lbl, lbl_w);
+    grp_row.end();
+    col.fixed(&grp_row, ctrl_h);
+
+    let format_reassign_note = {
+        let st_n = Rc::clone(state);
+        move |g: &str| -> String {
+            let n = st_n.borrow().store.borrow().task_count_in_group(g);
+            let word = if n == 1 { "task" } else { "tasks" };
+            format!("{n} {word} in '{g}' will be moved to '{DEFAULT_GROUP}'.")
+        }
+    };
+
+    let mut info_lbl = Frame::default()
+        .with_label(&format_reassign_note(&initial_grp))
+        .with_align(Align::Left | Align::Inside | Align::Wrap);
+    style_label(&mut info_lbl, Font::Helvetica, (fs - 1).max(10));
+    info_lbl.set_label_color(MUTED_FG);
+    col.fixed(&info_lbl, fs * 2 + 14);
+
+    let mut mid_spacer = Frame::default();
+    mid_spacer.set_frame(FrameType::FlatBox);
+    mid_spacer.set_color(WIN_BG);
+
+    let mut btn_row = Flex::default().row();
+    btn_row.set_pad(8);
+    let mut spacer = Frame::default();
+    spacer.set_frame(FrameType::FlatBox);
+    spacer.set_color(WIN_BG);
+    let mut cancel_btn = make_dark_button("Cancel");
+    let mut remove_btn = make_primary_button("Remove");
+    btn_row.fixed(&cancel_btn, (fs * 6 + 22).max(88));
+    btn_row.fixed(&remove_btn, (fs * 6 + 26).max(96));
+    btn_row.end();
+    col.fixed(&btn_row, (fs + 20).max(32));
+
+    col.end();
+    win.resizable(&col);
+    win.end();
+
+    {
+        let mut pwin = win.clone();
+        let grps = removable.clone();
+        let cg = Rc::clone(&chosen_group);
+        let mut gp_c = grp_pill.clone();
+        let mut info_c = info_lbl.clone();
+        grp_pill.on_click(move |ax, ay, mw| {
+            let cur = cg.borrow().clone();
+            let items: Vec<PopupItem> = grps
+                .iter()
+                .map(|g| PopupItem::plain(g).with_checked(*g == cur))
+                .collect();
+            if let Some(idx) = show_popup_menu(&mut pwin, ax, ay, mw, &items)
+                && let Some(selected_g) = grps.get(idx)
+            {
+                *cg.borrow_mut() = selected_g.clone();
+                gp_c.set_text(selected_g, false);
+                info_c.set_label(&format_reassign_note(selected_g));
+                pwin.redraw();
+            }
+        });
+    }
+
+    {
+        let st = Rc::clone(state);
+        let cg = Rc::clone(&chosen_group);
+        remove_btn.set_callback(move |_| {
+            let target = cg.borrow().clone();
+            let res = st.borrow().store.borrow_mut().delete_group(&target);
+            match res {
+                Ok(_) => {
+                    let mut s = st.borrow_mut();
+                    if s.last_used_group.as_deref() == Some(target.as_str()) {
+                        s.last_used_group = None;
+                    }
+                    s.sync_group_pill();
+                    s.refresh_visible_tasks();
+                    s.refresh_labels();
+                    if let Some(vh) = s.views_window.as_mut() {
+                        vh.refresh();
+                    }
+                    if let Some(mut w) = s.dialog_window.take() {
+                        w.hide();
+                    }
+                }
+                Err(msg) => {
+                    show_error(&msg);
+                    if let Some(dlg) = st.borrow_mut().dialog_window.as_mut() {
+                        dlg.make_modal(true);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let st = Rc::clone(state);
+        cancel_btn.set_callback(move |_| {
+            if let Some(mut w) = st.borrow_mut().dialog_window.take() {
+                w.hide();
+            }
+        });
+    }
+    {
+        let st = Rc::clone(state);
+        win.set_callback(move |w| {
+            let _ = st.borrow_mut().dialog_window.take();
+            w.hide();
+        });
+    }
+
+    win.show();
     state.borrow_mut().dialog_window = Some(win);
 }
 
@@ -1356,16 +1537,16 @@ pub fn run() {
                     0 => {
                         let items = vec![
                             PopupItem::plain("Add Task...").with_shortcut("Ctrl+N"),
-                            PopupItem::plain("Add Group...")
-                                .with_shortcut("Ctrl+G")
-                                .with_divider(),
+                            PopupItem::plain("Add Group...").with_shortcut("Ctrl+G"),
+                            PopupItem::plain("Remove Group...").with_divider(),
                             PopupItem::plain("Delete Selected").with_shortcut("Del"),
                         ];
                         if let Some(choice) = show_popup_menu(&mut pwin, ax, ay, 196, &items) {
                             match choice {
                                 0 => open_add_task_dialog(&st),
                                 1 => open_add_group_dialog(&st),
-                                2 => st.borrow_mut().handle_delete_selected(),
+                                2 => open_remove_group_dialog(&st),
+                                3 => st.borrow_mut().handle_delete_selected(),
                                 _ => {}
                             }
                         }
@@ -1459,6 +1640,7 @@ pub fn run() {
     let state = Rc::new(RefCell::new(UiState {
         store: Rc::clone(&store_rc),
         active_filter: FilterMode::All,
+        last_used_group: None,
         visible_tasks: Vec::new(),
         selected_task: None,
         hovered_cell: None,
@@ -1755,20 +1937,74 @@ pub fn run() {
                         if is_popup_open() {
                             return;
                         }
-                        let action_label = if is_hidden { "Unhide" } else { "Hide" };
-                        let items = vec![PopupItem::plain(action_label)];
-                        if show_popup_menu(&mut pwin, mx, my, 132, &items).is_some() {
-                            let mut s = st_p.borrow_mut();
-                            let changed = s
-                                .store
-                                .borrow_mut()
-                                .set_task_hidden(Some(&task_name), !is_hidden);
-                            if changed {
-                                s.selected_task = None;
-                                s.last_click = None;
-                                s.refresh_visible_tasks();
-                                s.refresh_labels();
+                        let hide_label = if is_hidden { "Unhide" } else { "Hide" };
+                        let items = vec![
+                            PopupItem::plain("Change Group...").with_divider(),
+                            PopupItem::plain(hide_label),
+                        ];
+                        match show_popup_menu(&mut pwin, mx, my, 152, &items) {
+                            Some(0) => {
+                                // Open alphabetical group picker right at cursor on next tick
+                                let st_g = Rc::clone(&st_p);
+                                let t_owned = task_name.clone();
+                                let mut pwin2 = pwin.clone();
+                                app::add_timeout3(0.0, move |_| {
+                                    if is_popup_open() {
+                                        return;
+                                    }
+                                    let (groups, cur_grp) = {
+                                        let s = st_g.borrow();
+                                        let store = s.store.borrow();
+                                        let cur = store
+                                            .get_task(&t_owned)
+                                            .map(|t| t.group.clone())
+                                            .unwrap_or_else(|| DEFAULT_GROUP.to_string());
+                                        (store.group_names(), cur)
+                                    };
+                                    let grp_items: Vec<PopupItem> = groups
+                                        .iter()
+                                        .map(|g| PopupItem::plain(g).with_checked(*g == cur_grp))
+                                        .collect();
+                                    if let Some(g_idx) =
+                                        show_popup_menu(&mut pwin2, mx, my, 156, &grp_items)
+                                        && let Some(chosen_grp) = groups.get(g_idx)
+                                    {
+                                        let res = st_g
+                                            .borrow()
+                                            .store
+                                            .borrow_mut()
+                                            .set_task_group(&t_owned, chosen_grp);
+                                        match res {
+                                            Ok(_) => {
+                                                let mut s = st_g.borrow_mut();
+                                                s.refresh_visible_tasks();
+                                                s.refresh_labels();
+                                                if let Some(vh) = s.views_window.as_mut() {
+                                                    vh.refresh();
+                                                }
+                                            }
+                                            Err(err) => show_error(&err),
+                                        }
+                                    }
+                                });
                             }
+                            Some(1) => {
+                                let mut s = st_p.borrow_mut();
+                                let changed = s
+                                    .store
+                                    .borrow_mut()
+                                    .set_task_hidden(Some(&task_name), !is_hidden);
+                                if changed {
+                                    s.selected_task = None;
+                                    s.last_click = None;
+                                    s.refresh_visible_tasks();
+                                    s.refresh_labels();
+                                    if let Some(vh) = s.views_window.as_mut() {
+                                        vh.refresh();
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     });
                     return true;

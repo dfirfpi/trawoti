@@ -18,18 +18,130 @@ pub struct InstanceLock {
 
 impl InstanceLock {
     pub fn acquire(path: &Path) -> Result<Self, LockError> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|e| LockError::Io(format!("Cannot open lock file '{}': {e}", path.display())))?;
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.is_dir()
+        {
+            return Err(LockError::Io(format!(
+                "Cannot open lock file '{}': path is a directory",
+                path.display()
+            )));
+        }
 
-        try_lock_exclusive(&file, path)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent.is_dir() {
+            return Err(LockError::Io(format!(
+                "Cannot open lock file '{}': parent directory does not exist",
+                path.display()
+            )));
+        }
 
-        Ok(Self { _file: file })
+        acquire_platform_lock(path)
     }
+}
+
+#[cfg(unix)]
+fn is_unsupported_fs_lock_err(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(22 | 37 | 38 | 45 | 95) // EINVAL, ENOLCK, ENOSYS, ENOTSUP (macOS), EOPNOTSUPP (Linux)
+    )
+}
+
+#[cfg(unix)]
+fn fallback_temp_lock_path(target: &Path) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+
+    let abs = std::fs::canonicalize(target)
+        .or_else(|_| std::path::absolute(target))
+        .unwrap_or_else(|_| target.to_path_buf());
+
+    // Deterministic 64-bit FNV-1a hash of the target lock path
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in abs.as_os_str().as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+
+    std::env::temp_dir().join(format!("trawoti-instance-{hash:016x}.lock"))
+}
+
+#[cfg(unix)]
+fn acquire_temp_fallback_lock(original_target: &Path) -> Result<InstanceLock, LockError> {
+    let tmp_lock = fallback_temp_lock_path(original_target);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&tmp_lock)
+        .map_err(|e| {
+            LockError::Io(format!(
+                "Cannot open fallback lock file '{}': {e}",
+                tmp_lock.display()
+            ))
+        })?;
+
+    try_lock_exclusive(&file, &tmp_lock)?;
+    Ok(InstanceLock { _file: file })
+}
+
+#[cfg(unix)]
+fn acquire_platform_lock(path: &Path) -> Result<InstanceLock, LockError> {
+    let open_res = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .or_else(|e| {
+            // FUSE mounts such as gvfsd-smb may reject simultaneous O_RDWR
+            if is_unsupported_fs_lock_err(&e) {
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(path)
+            } else {
+                Err(e)
+            }
+        });
+
+    let file = match open_res {
+        Ok(f) => f,
+        Err(e) if is_unsupported_fs_lock_err(&e) => return acquire_temp_fallback_lock(path),
+        Err(e) => {
+            return Err(LockError::Io(format!(
+                "Cannot open lock file '{}': {e}",
+                path.display()
+            )));
+        }
+    };
+
+    match try_lock_exclusive(&file, path) {
+        Ok(()) => Ok(InstanceLock { _file: file }),
+        Err(LockError::AlreadyRunning) => Err(LockError::AlreadyRunning),
+        Err(LockError::Io(_)) => acquire_temp_fallback_lock(path),
+    }
+}
+
+#[cfg(not(unix))]
+fn acquire_platform_lock(path: &Path) -> Result<InstanceLock, LockError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| LockError::Io(format!("Cannot open lock file '{}': {e}", path.display())))?;
+
+    try_lock_exclusive(&file, path)?;
+    Ok(InstanceLock { _file: file })
 }
 
 #[cfg(unix)]
@@ -216,5 +328,31 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_temp_lock_enforces_singleton_for_same_samba_target() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let fake_smb_a = Path::new("/mnt/samba_share_test").join(format!("proj_a_{nanos}.lock"));
+        let fake_smb_b = Path::new("/mnt/samba_share_test").join(format!("proj_b_{nanos}.lock"));
+
+        let tmp_path_a = fallback_temp_lock_path(&fake_smb_a);
+        let tmp_path_b = fallback_temp_lock_path(&fake_smb_b);
+
+        let guard_a = acquire_temp_fallback_lock(&fake_smb_a).unwrap();
+        assert_eq!(
+            acquire_temp_fallback_lock(&fake_smb_a).err(),
+            Some(LockError::AlreadyRunning)
+        );
+        let guard_b = acquire_temp_fallback_lock(&fake_smb_b).unwrap();
+
+        drop(guard_a);
+        drop(guard_b);
+        let _ = fs::remove_file(&tmp_path_a);
+        let _ = fs::remove_file(&tmp_path_b);
     }
 }

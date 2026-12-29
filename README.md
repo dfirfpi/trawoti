@@ -4,7 +4,7 @@ trawoti (track work time) is a lightweight desktop work-time tracker written in 
 
 ## Features
 
-- Group and task management with alphabetical ordering and hide/unhide support
+- Group and task management with alphabetical ordering, group removal (moving tasks to `default`), task group reassignment, and hide/unhide support
 - Single-click to inspect a task; double-click a task or the running card to start/stop
 - Local SQLite storage (`trawoti.db`) with low disk-write overhead (flushes on stop, switch, exit, or every 60s when dirty)
 - Automatic yearly archive (`trawoti-YYYY.db`) with non-cumulative counters while keeping groups and tasks
@@ -23,7 +23,7 @@ trawoti (track work time) is a lightweight desktop work-time tracker written in 
 - `Ctrl+L`: Global view
 - `Ctrl+,`: Font & appearance settings
 - `Ctrl++` / `Ctrl+-`: Increase / decrease font size (`10`..`16` px)
-- Right-click a task: Hide / Unhide
+- Right-click a task: Change Group / Hide / Unhide
 
 ## Dependencies
 

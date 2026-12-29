@@ -167,6 +167,7 @@ impl TaskStore {
     /// Defensively opens and validates `trawoti.db`, or initializes a fresh database on first run.
     /// Automatically archives and rolls over to `now.year` if a year change is detected.
     pub fn load(path: &Path, now: SimpleDate) -> Result<Self, LoadError> {
+        let mut is_legacy_wal = false;
         let exists = match fs::metadata(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(LoadError::Io(describe_io_error(path, "access", &e))),
@@ -192,13 +193,15 @@ impl TaskStore {
                         path.display()
                     )));
                 }
-                let mut hdr = [0u8; 16];
-                if f.read_exact(&mut hdr).is_err() || &hdr != SQLITE_HEADER_MAGIC {
+                let mut hdr = [0u8; 20];
+                if f.read_exact(&mut hdr).is_err() || &hdr[0..16] != SQLITE_HEADER_MAGIC {
                     return Err(LoadError::Corrupted(format!(
                         "File '{}' is not a valid SQLite 3 database.",
                         path.display()
                     )));
                 }
+                // SQLite header bytes 18 & 19 equal 2 when the DB was left in WAL mode
+                is_legacy_wal = hdr[18] == 2 || hdr[19] == 2;
                 true
             }
         };
@@ -207,13 +210,11 @@ impl TaskStore {
             return Self::create_fresh_file(path, now.year, true).map_err(LoadError::Io);
         }
 
-        let conn = Connection::open(path).map_err(|e| classify_sqlite_open_err(path, &e))?;
-        configure_connection(&conn).map_err(|e| {
-            LoadError::Corrupted(format!(
-                "Database '{}' failed initialization/WAL setup: {e}",
-                path.display()
-            ))
-        })?;
+        if is_legacy_wal && is_network_or_fuse_path(path) {
+            migrate_wal_db_via_local_temp(path).map_err(LoadError::Io)?;
+        }
+
+        let conn = open_existing_db_connection(path)?;
 
         let (
             db_year,
@@ -281,36 +282,32 @@ impl TaskStore {
     }
 
     fn create_fresh_file(path: &Path, year: i32, with_sample: bool) -> Result<Self, String> {
-        let conn = Connection::open(path)
-            .map_err(|e| format!("Cannot create '{}': {e}", path.display()))?;
-        configure_connection(&conn)
-            .map_err(|e| format!("Cannot configure '{}': {e}", path.display()))?;
         let default_geom = WindowGeometry::default();
-        init_schema(
-            &conn,
+        let conn = create_new_db_with_fallback(
+            path,
             year,
             DEFAULT_FONT_SIZE,
             DEFAULT_FONT_FAMILY,
             default_geom,
-        )
-        .map_err(|e| format!("Cannot initialize schema in '{}': {e}", path.display()))?;
-
-        conn.execute(
-            "INSERT OR IGNORE INTO groups (name) VALUES (?1)",
-            params![DEFAULT_GROUP],
-        )
-        .map_err(|e| format!("Failed to insert default group: {e}"))?;
+            |tx_conn| {
+                tx_conn.execute(
+                    "INSERT OR IGNORE INTO groups (name) VALUES (?1)",
+                    params![DEFAULT_GROUP],
+                )?;
+                if with_sample {
+                    tx_conn.execute(
+                        "INSERT INTO tasks (name, group_name, hidden) VALUES ('sample', ?1, 0)",
+                        params![DEFAULT_GROUP],
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
 
         let mut groups = BTreeSet::new();
         groups.insert(DEFAULT_GROUP.to_string());
         let mut tasks = BTreeMap::new();
-
         if with_sample {
-            conn.execute(
-                "INSERT INTO tasks (name, group_name, hidden) VALUES ('sample', ?1, 0)",
-                params![DEFAULT_GROUP],
-            )
-            .map_err(|e| format!("Failed to insert sample task: {e}"))?;
             tasks.insert("sample".to_string(), Task::default());
         }
 
@@ -349,8 +346,8 @@ impl TaskStore {
         fs::rename(path, &backup_path)
             .map_err(|e| describe_io_error(path, "rename corrupted database", &e))?;
 
-        // Clean up any stale SQLite WAL/SHM sidecars left by the corrupted file
-        remove_wal_sidecars(path);
+        // Clean up any stale SQLite sidecars left by the corrupted file
+        remove_db_sidecars(path);
 
         Self::create_fresh_file(path, year, false)
     }
@@ -380,40 +377,29 @@ impl TaskStore {
             }
             fs::rename(&self.db_path, &archive_path)
                 .map_err(|e| describe_io_error(&self.db_path, "archive previous year DB", &e))?;
-            remove_wal_sidecars(&self.db_path);
+            remove_db_sidecars(&self.db_path);
 
-            let new_conn = Connection::open(&self.db_path)
-                .map_err(|e| format!("Cannot create new year DB '{}': {e}", self.db_path.display()))?;
-            configure_connection(&new_conn)
-                .map_err(|e| format!("Cannot configure new year DB: {e}"))?;
-            init_schema(
-                &new_conn,
+            let groups_snap = self.groups.clone();
+            let tasks_snap = self.tasks.clone();
+            let new_conn = create_new_db_with_fallback(
+                &self.db_path,
                 new_year,
                 self.font_size,
                 &self.font_family,
                 self.win_geometry,
-            )
-            .map_err(|e| format!("Cannot init new year schema: {e}"))?;
-
-            new_conn
-                .execute_batch("BEGIN IMMEDIATE;")
-                .map_err(|e| format!("DB transaction error: {e}"))?;
-            for g in &self.groups {
-                new_conn
-                    .execute("INSERT INTO groups (name) VALUES (?1)", params![g])
-                    .map_err(|e| format!("Failed to propagate group '{g}': {e}"))?;
-            }
-            for (name, task) in &self.tasks {
-                new_conn
-                    .execute(
-                        "INSERT INTO tasks (name, group_name, hidden) VALUES (?1, ?2, ?3)",
-                        params![name, task.group, i32::from(task.hidden)],
-                    )
-                    .map_err(|e| format!("Failed to propagate task '{name}': {e}"))?;
-            }
-            new_conn
-                .execute_batch("COMMIT;")
-                .map_err(|e| format!("DB commit error: {e}"))?;
+                |tx_conn| {
+                    for g in &groups_snap {
+                        tx_conn.execute("INSERT INTO groups (name) VALUES (?1)", params![g])?;
+                    }
+                    for (name, task) in &tasks_snap {
+                        tx_conn.execute(
+                            "INSERT INTO tasks (name, group_name, hidden) VALUES (?1, ?2, ?3)",
+                            params![name, task.group, i32::from(task.hidden)],
+                        )?;
+                    }
+                    Ok(())
+                },
+            )?;
 
             self.conn = new_conn;
         } else {
@@ -741,6 +727,135 @@ impl TaskStore {
         Ok(name.to_string())
     }
 
+    /// Reassigns an existing task to another group (`new_group` is validated and matched
+    /// case-insensitively against existing groups).
+    pub fn set_task_group(&mut self, task_name: &str, new_group: &str) -> Result<String, String> {
+        let Some(curr_grp) = self.tasks.get(task_name).map(|t| t.group.clone()) else {
+            return Err(format!("Task '{task_name}' does not exist."));
+        };
+
+        let trimmed = new_group.trim();
+        let target_group = if trimmed.is_empty() {
+            DEFAULT_GROUP.to_string()
+        } else {
+            validate_group_name(trimmed)?;
+            let lower = trimmed.to_lowercase();
+            self.groups
+                .iter()
+                .find(|g| g.to_lowercase() == lower)
+                .cloned()
+                .unwrap_or_else(|| trimmed.to_string())
+        };
+
+        if curr_grp == target_group {
+            return Ok(target_group);
+        }
+
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| format!("Failed starting transaction: {e}"))?;
+
+        let db_res = (|| -> rusqlite::Result<()> {
+            if !self.groups.contains(&target_group) {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO groups (name) VALUES (?1)",
+                    params![&target_group],
+                )?;
+            }
+            self.conn.execute(
+                "UPDATE tasks SET group_name = ?1 WHERE name = ?2",
+                params![&target_group, task_name],
+            )?;
+            Ok(())
+        })();
+
+        match db_res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("COMMIT;")
+                    .map_err(|e| format!("Failed committing group change: {e}"))?;
+                self.groups.insert(target_group.clone());
+                if let Some(task) = self.tasks.get_mut(task_name) {
+                    task.group = target_group.clone();
+                }
+                Ok(target_group)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(format!("Database error moving task '{task_name}': {e}"))
+            }
+        }
+    }
+
+    /// Removes a custom group (rejecting `'default'`) and moves all of its tasks to `'default'`.
+    /// Returns the number of tasks reassigned to `'default'`.
+    pub fn delete_group(&mut self, raw_group: &str) -> Result<usize, String> {
+        let trimmed = raw_group.trim();
+        if trimmed.is_empty() {
+            return Err("Group name cannot be empty.".to_string());
+        }
+        if trimmed.eq_ignore_ascii_case(DEFAULT_GROUP) {
+            return Err("The 'default' group cannot be removed.".to_string());
+        }
+
+        let Some(target) = self
+            .groups
+            .iter()
+            .find(|g| g.eq_ignore_ascii_case(trimmed))
+            .cloned()
+        else {
+            return Err(format!("Group '{trimmed}' does not exist."));
+        };
+
+        let moved_count = self
+            .tasks
+            .values()
+            .filter(|t| t.group == target)
+            .count();
+
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| format!("Failed starting group removal transaction: {e}"))?;
+
+        let db_res = (|| -> rusqlite::Result<()> {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO groups (name) VALUES (?1)",
+                params![DEFAULT_GROUP],
+            )?;
+            self.conn.execute(
+                "UPDATE tasks SET group_name = ?1 WHERE group_name = ?2",
+                params![DEFAULT_GROUP, &target],
+            )?;
+            self.conn
+                .execute("DELETE FROM groups WHERE name = ?1", params![&target])?;
+            Ok(())
+        })();
+
+        match db_res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("COMMIT;")
+                    .map_err(|e| format!("Failed committing group removal: {e}"))?;
+                self.groups.insert(DEFAULT_GROUP.to_string());
+                self.groups.remove(&target);
+                for task in self.tasks.values_mut() {
+                    if task.group == target {
+                        task.group = DEFAULT_GROUP.to_string();
+                    }
+                }
+                Ok(moved_count)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(format!("Database error removing group '{target}': {e}"))
+            }
+        }
+    }
+
+    pub fn task_count_in_group(&self, group_name: &str) -> usize {
+        self.tasks.values().filter(|t| t.group == group_name).count()
+    }
+
     pub fn set_task_hidden(&mut self, selected: Option<&str>, hidden: bool) -> bool {
         let Some(name) = selected.filter(|s| !s.is_empty()) else {
             return false;
@@ -871,7 +986,7 @@ impl TaskStore {
         if !archive.is_file() {
             return 0;
         }
-        let Ok(conn) = Connection::open(&archive) else {
+        let Ok(conn) = open_archive_db_connection(&archive) else {
             return 0;
         };
         conn.query_row(
@@ -916,7 +1031,7 @@ impl TaskStore {
             if !archive.is_file() {
                 continue;
             }
-            if let Ok(conn) = Connection::open(&archive)
+            if let Ok(conn) = open_archive_db_connection(&archive)
                 && let Ok(mut stmt) = conn.prepare(
                     "SELECT work_date, task_name, seconds FROM time_entries
                      WHERE work_date >= ?1 AND work_date <= ?2 AND seconds > 0",
@@ -1015,7 +1130,7 @@ impl TaskStore {
                     date.to_iso()
                 ));
             }
-            let conn = Connection::open(&archive)
+            let conn = open_archive_db_connection(&archive)
                 .map_err(|e| format!("Cannot open archive '{}': {e}", archive.display()))?;
             let _ = conn.execute("PRAGMA foreign_keys = ON;", []);
             let iso = date.to_iso();
@@ -1106,7 +1221,7 @@ impl TaskStore {
             }
         } else {
             let archive = self.archive_path_for_year(filter.year);
-            if let Ok(conn) = Connection::open(&archive)
+            if let Ok(conn) = open_archive_db_connection(&archive)
                 && let Ok(mut stmt) = conn.prepare(
                     "SELECT e.work_date, COALESCE(t.group_name, 'default'), e.task_name, e.seconds
                      FROM time_entries e
@@ -1184,18 +1299,341 @@ fn parent_dir(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn remove_wal_sidecars(db_path: &Path) {
+fn remove_db_sidecars(db_path: &Path) {
     let base = db_path.to_string_lossy();
     let _ = fs::remove_file(format!("{base}-wal"));
     let _ = fs::remove_file(format!("{base}-shm"));
+    let _ = fs::remove_file(format!("{base}-journal"));
+    let _ = fs::remove_dir(format!("{base}.lock"));
 }
 
 fn configure_connection(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
-         PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;",
-    )
+         PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;",
+    )?;
+    // Standard rollback journal (`DELETE`) works across local filesystems AND network shares
+    // (Samba/CIFS, NFS, SSHFS, GVFS) without requiring `-shm` mmap or byte-range lock upgrades.
+    if conn.execute_batch("PRAGMA journal_mode = DELETE;").is_err() {
+        conn.execute_batch("PRAGMA journal_mode = MEMORY;")?;
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_network_fstype(fstype: &str) -> bool {
+    let f = fstype.to_ascii_lowercase();
+    matches!(
+        f.as_str(),
+        "cifs"
+            | "smb3"
+            | "smbfs"
+            | "nfs"
+            | "nfs4"
+            | "9p"
+            | "ceph"
+            | "afs"
+            | "ncpfs"
+            | "davfs"
+            | "vboxsf"
+            | "vmhgfs"
+    ) || f.starts_with("fuse.")
+        || f == "fuse"
+        || f.starts_with("smb")
+        || f.starts_with("cifs")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mount_field(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'7').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val = ((bytes[i + 1] - b'0') << 6)
+                | ((bytes[i + 2] - b'0') << 3)
+                | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn fstype_for_path_in_mounts(abs_path: &Path, mounts_text: &str) -> Option<String> {
+    let mut best_match: Option<(usize, String)> = None;
+    for line in mounts_text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(_dev) = parts.next() else {
+            continue;
+        };
+        let Some(mp_raw) = parts.next() else {
+            continue;
+        };
+        let Some(fstype) = parts.next() else {
+            continue;
+        };
+        let mp_unescaped = unescape_mount_field(mp_raw);
+        let mp_path = Path::new(&mp_unescaped);
+        if abs_path.starts_with(mp_path) {
+            let depth = mp_unescaped.len();
+            if best_match.as_ref().is_none_or(|(best_d, _)| depth >= *best_d) {
+                best_match = Some((depth, fstype.to_string()));
+            }
+        }
+    }
+    best_match.map(|(_, fs)| fs)
+}
+
+#[cfg(target_os = "linux")]
+fn is_network_or_fuse_path(path: &Path) -> bool {
+    let dir = parent_dir(path);
+    let abs = fs::canonicalize(dir)
+        .or_else(|_| std::path::absolute(dir))
+        .unwrap_or_else(|_| dir.to_path_buf());
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts")
+        && let Some(fstype) = fstype_for_path_in_mounts(&abs, &mounts)
+    {
+        return is_network_fstype(&fstype);
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_network_or_fuse_path(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn sqlite_file_uri_with_vfs(path: &Path, vfs: &str) -> io::Result<String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let abs = std::path::absolute(path)?;
+    let bytes = abs.as_os_str().as_bytes();
+    let mut uri = String::with_capacity(bytes.len() + 32);
+    uri.push_str("file://");
+    for &b in bytes {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                uri.push(b as char);
+            }
+            _ => {
+                uri.push_str(&format!("%{b:02X}"));
+            }
+        }
+    }
+    uri.push_str("?vfs=");
+    uri.push_str(vfs);
+    Ok(uri)
+}
+
+#[cfg(unix)]
+fn open_with_optional_unix_vfs(path: &Path, vfs: Option<&str>) -> rusqlite::Result<Connection> {
+    match vfs {
+        None => Connection::open(path),
+        Some(vfs_name) => {
+            // Safe because `InstanceLock` guarantees single-instance execution
+            let _ = fs::remove_dir(format!("{}.lock", path.to_string_lossy()));
+            let uri = sqlite_file_uri_with_vfs(path, vfs_name)
+                .map_err(|_| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            Connection::open_with_flags(uri, flags)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn candidate_unix_vfses(path: &Path) -> [Option<&'static str>; 3] {
+    if is_network_or_fuse_path(path) {
+        [Some("unix-dotfile"), Some("unix-none"), None]
+    } else {
+        [None, Some("unix-dotfile"), Some("unix-none")]
+    }
+}
+
+/// Converts a legacy WAL-flagged DB on a network share into rollback (`DELETE`) mode via local `/tmp`.
+fn migrate_wal_db_via_local_temp(path: &Path) -> Result<(), String> {
+    let tmp = std::env::temp_dir().join(format!("trawoti-wal-mig-{}.db", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    remove_db_sidecars(&tmp);
+
+    fs::copy(path, &tmp).map_err(|e| describe_io_error(path, "copy WAL database", &e))?;
+    let src_wal = PathBuf::from(format!("{}-wal", path.to_string_lossy()));
+    if src_wal.is_file() {
+        let dst_wal = PathBuf::from(format!("{}-wal", tmp.to_string_lossy()));
+        let _ = fs::copy(&src_wal, &dst_wal);
+    }
+
+    let mig_res = (|| -> rusqlite::Result<()> {
+        let c = Connection::open(&tmp)?;
+        c.execute_batch("PRAGMA journal_mode = DELETE;")?;
+        Ok(())
+    })();
+
+    if let Err(e) = mig_res {
+        let _ = fs::remove_file(&tmp);
+        remove_db_sidecars(&tmp);
+        return Err(format!(
+            "Failed migrating WAL database '{}' for network share: {e}",
+            path.display()
+        ));
+    }
+
+    fs::copy(&tmp, path).map_err(|e| describe_io_error(path, "write migrated database", &e))?;
+    let _ = fs::remove_file(&tmp);
+    remove_db_sidecars(&tmp);
+    remove_db_sidecars(path);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_existing_db_connection(path: &Path) -> Result<Connection, LoadError> {
+    let candidates = candidate_unix_vfses(path);
+    let mut last_err: Option<LoadError> = None;
+
+    for vfs in candidates {
+        match open_with_optional_unix_vfs(path, vfs) {
+            Ok(conn) => {
+                if let Err(e) = configure_connection(&conn) {
+                    last_err = Some(LoadError::Io(format!(
+                        "Database '{}' failed configuration: {e}",
+                        path.display()
+                    )));
+                    continue;
+                }
+                return Ok(conn);
+            }
+            Err(e) => {
+                let classified = classify_sqlite_open_err(path, &e);
+                if matches!(classified, LoadError::Corrupted(_)) {
+                    return Err(classified);
+                }
+                last_err = Some(classified);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        LoadError::Io(format!("Cannot open database '{}'.", path.display()))
+    }))
+}
+
+#[cfg(not(unix))]
+fn open_existing_db_connection(path: &Path) -> Result<Connection, LoadError> {
+    let conn = Connection::open(path).map_err(|e| classify_sqlite_open_err(path, &e))?;
+    configure_connection(&conn).map_err(|e| {
+        LoadError::Corrupted(format!(
+            "Database '{}' failed initialization: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(conn)
+}
+
+#[cfg(unix)]
+fn open_archive_db_connection(path: &Path) -> rusqlite::Result<Connection> {
+    let mut last_err = None;
+    for vfs in candidate_unix_vfses(path) {
+        match open_with_optional_unix_vfs(path, vfs) {
+            Ok(conn) => {
+                let _ = configure_connection(&conn);
+                return Ok(conn);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or(rusqlite::Error::InvalidQuery))
+}
+
+#[cfg(not(unix))]
+fn open_archive_db_connection(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    let _ = configure_connection(&conn);
+    Ok(conn)
+}
+
+#[cfg(unix)]
+fn create_new_db_with_fallback<F>(
+    path: &Path,
+    year: i32,
+    font_size: i32,
+    font_family: &str,
+    geom: WindowGeometry,
+    seed: F,
+) -> Result<Connection, String>
+where
+    F: Fn(&Connection) -> rusqlite::Result<()>,
+{
+    let candidates = candidate_unix_vfses(path);
+    let mut last_err = String::new();
+
+    for vfs in candidates {
+        let attempt = (|| -> rusqlite::Result<Connection> {
+            let conn = open_with_optional_unix_vfs(path, vfs)?;
+            configure_connection(&conn)?;
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            init_schema(&conn, year, font_size, font_family, geom)?;
+            seed(&conn)?;
+            conn.execute_batch("COMMIT;")?;
+            Ok(conn)
+        })();
+
+        match attempt {
+            Ok(conn) => return Ok(conn),
+            Err(e) => {
+                last_err = e.to_string();
+                let _ = fs::remove_file(path);
+                remove_db_sidecars(path);
+            }
+        }
+    }
+
+    Err(format!("Cannot create '{}': {last_err}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn create_new_db_with_fallback<F>(
+    path: &Path,
+    year: i32,
+    font_size: i32,
+    font_family: &str,
+    geom: WindowGeometry,
+    seed: F,
+) -> Result<Connection, String>
+where
+    F: Fn(&Connection) -> rusqlite::Result<()>,
+{
+    let attempt = (|| -> rusqlite::Result<Connection> {
+        let conn = Connection::open(path)?;
+        configure_connection(&conn)?;
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        init_schema(&conn, year, font_size, font_family, geom)?;
+        seed(&conn)?;
+        conn.execute_batch("COMMIT;")?;
+        Ok(conn)
+    })();
+
+    match attempt {
+        Ok(conn) => Ok(conn),
+        Err(e) => {
+            let _ = fs::remove_file(path);
+            remove_db_sidecars(path);
+            Err(format!("Cannot create '{}': {e}", path.display()))
+        }
+    }
 }
 
 fn init_schema(
@@ -2412,6 +2850,162 @@ mod tests {
         assert_eq!(store.task_last_worked_date("docs"), Some(dec23));
 
         drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn samba_and_network_mount_fstype_detection_handles_escaped_paths() {
+        let sample_mounts = "\
+/dev/nvme0n1p2 / ext4 rw,relatime 0 0
+//nas.local/work /mnt/Samba\\040Share cifs rw,vers=3.1.1 0 0
+gvfsd-fuse /run/user/1000/gvfs fuse.gvfsd-fuse rw,nosuid,nodev 0 0
+";
+        assert_eq!(
+            fstype_for_path_in_mounts(Path::new("/home/user/Documents/trawoti"), sample_mounts)
+                .as_deref(),
+            Some("ext4")
+        );
+        assert!(!is_network_fstype("ext4"));
+
+        let smb_fs =
+            fstype_for_path_in_mounts(Path::new("/mnt/Samba Share/team/trawoti"), sample_mounts)
+                .unwrap();
+        assert_eq!(smb_fs, "cifs");
+        assert!(is_network_fstype(&smb_fs));
+
+        let gvfs_fs = fstype_for_path_in_mounts(
+            Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=work"),
+            sample_mounts,
+        )
+        .unwrap();
+        assert_eq!(gvfs_fs, "fuse.gvfsd-fuse");
+        assert!(is_network_fstype(&gvfs_fs));
+        assert!(is_network_fstype("smb3"));
+        assert!(is_network_fstype("nfs4"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn samba_compatible_unix_dotfile_and_none_vfs_create_write_and_migrate_wal() {
+        let dir = temp_dir("smb_vfs #1");
+        let today = d(2026, 12, 29);
+
+        for vfs in ["unix-dotfile", "unix-none"] {
+            let db_path = dir.join(format!("test_{vfs}.db"));
+            {
+                let conn = open_with_optional_unix_vfs(&db_path, Some(vfs)).unwrap();
+                configure_connection(&conn).unwrap();
+                let jmode: String = conn
+                    .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+                    .unwrap();
+                assert_ne!(jmode.to_ascii_lowercase(), "wal");
+
+                conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+                init_schema(
+                    &conn,
+                    2026,
+                    DEFAULT_FONT_SIZE,
+                    DEFAULT_FONT_FAMILY,
+                    WindowGeometry::default(),
+                )
+                .unwrap();
+                conn.execute("INSERT INTO groups (name) VALUES ('default')", [])
+                    .unwrap();
+                conn.execute(
+                    "INSERT INTO tasks (name, group_name, hidden) VALUES ('smb-task', 'default', 0)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO time_entries (work_date, task_name, seconds) VALUES ('2026-12-29', 'smb-task', 1800)",
+                    [],
+                )
+                .unwrap();
+                conn.execute_batch("COMMIT;").unwrap();
+            }
+
+            let loaded = TaskStore::load(&db_path, today).unwrap();
+            assert_eq!(loaded.task_day_seconds("smb-task", today), 1800);
+        }
+
+        // Verify legacy WAL-mode DB migrates cleanly to rollback mode so unix-dotfile can open it
+        let wal_db = dir.join("legacy_wal.db");
+        {
+            let conn = Connection::open(&wal_db).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL;").unwrap();
+            init_schema(
+                &conn,
+                2026,
+                DEFAULT_FONT_SIZE,
+                DEFAULT_FONT_FAMILY,
+                WindowGeometry::default(),
+            )
+            .unwrap();
+            conn.execute("INSERT INTO groups (name) VALUES ('default')", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO tasks (name, group_name, hidden) VALUES ('migrated', 'default', 0)",
+                [],
+            )
+            .unwrap();
+        }
+        migrate_wal_db_via_local_temp(&wal_db).unwrap();
+        let dot_conn = open_with_optional_unix_vfs(&wal_db, Some("unix-dotfile")).unwrap();
+        let count: i64 = dot_conn
+            .query_row("SELECT COUNT(*) FROM tasks WHERE name = 'migrated'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        drop(dot_conn);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_group_moves_tasks_to_default_and_set_task_group_reassigns() {
+        let dir = temp_dir("grp_move_del");
+        let db_path = dir.join(STORAGE_FILE);
+        let today = d(2026, 12, 29);
+
+        let mut store = TaskStore::load(&db_path, today).unwrap();
+        let _ = store.delete_task(Some("sample"));
+        store.add_group("backend").unwrap();
+        store.add_group("cloud").unwrap();
+        store.add_task("backend", "auth-api").unwrap();
+        store.add_task("backend", "legacy-job").unwrap();
+        store.set_task_hidden(Some("legacy-job"), true);
+
+        // Cannot remove 'default'
+        assert!(store.delete_group("default").is_err());
+        assert!(store.delete_group("DEFAULT").is_err());
+
+        // Move `auth-api` from `backend` -> `cloud`
+        assert_eq!(store.set_task_group("auth-api", "cloud").unwrap(), "cloud");
+        assert_eq!(store.get_task("auth-api").unwrap().group, "cloud");
+        assert_eq!(store.task_count_in_group("backend"), 1);
+        assert_eq!(store.task_count_in_group("cloud"), 1);
+
+        // Remove `backend` -> hidden `legacy-job` moves to `default`
+        let moved = store.delete_group("backend").unwrap();
+        assert_eq!(moved, 1);
+        assert!(!store.groups.contains("backend"));
+        assert_eq!(store.get_task("legacy-job").unwrap().group, "default");
+        assert!(store.get_task("legacy-job").unwrap().hidden);
+
+        // Remove `cloud` -> `auth-api` moves to `default`
+        let moved2 = store.delete_group("cloud").unwrap();
+        assert_eq!(moved2, 1);
+        assert_eq!(store.group_names(), vec!["default"]);
+        assert_eq!(store.get_task("auth-api").unwrap().group, "default");
+
+        drop(store);
+        let reloaded = TaskStore::load(&db_path, today).unwrap();
+        assert_eq!(reloaded.group_names(), vec!["default"]);
+        assert_eq!(reloaded.get_task("auth-api").unwrap().group, "default");
+        assert_eq!(reloaded.get_task("legacy-job").unwrap().group, "default");
+        drop(reloaded);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
