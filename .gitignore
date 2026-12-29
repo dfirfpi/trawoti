@@ -1,0 +1,17 @@
+# Rust / Cargo build artifacts
+/target/
+/dist/
+/release_assets/
+**/*.rs.bk
+*.pdb
+
+# OS & Editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Local project notes & prompts
+PROMPT.md
+TODO
